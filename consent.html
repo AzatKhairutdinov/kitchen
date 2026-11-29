@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Kitchen — доступ приложению</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;background:#faf8f5;color:#222;margin:0;padding:24px;display:flex;justify-content:center}
+main{max-width:420px;width:100%}
+h1{font-size:20px;margin:0 0 12px}
+.card{background:#fff;border:1px solid #e6e0d8;border-radius:12px;padding:16px;margin:12px 0}
+input,button{font-size:16px;padding:12px;border-radius:8px;border:1px solid #ccc;width:100%;box-sizing:border-box;margin:6px 0}
+button{background:#2e7d32;color:#fff;border:0;cursor:pointer}
+button.deny{background:#eee;color:#333}
+.muted{color:#777;font-size:14px}
+code{word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+<h1>Kitchen — запрос доступа</h1>
+<div id="app" class="card">Загрузка…</div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.min.js"></script>
+<script>
+const SB_URL='https://ymbcgllgbbmiugctsvfu.supabase.co';
+const SB_KEY='sb_publishable_5sPICvkOXTlYSNx_cAQH1Q_HYqYzG23';
+const sb=supabase.createClient(SB_URL,SB_KEY);
+const app=document.getElementById('app');
+const authId=new URLSearchParams(location.search).get('authorization_id');
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function main(){
+  if(!authId){app.textContent='Нет authorization_id. Эта страница открывается только из потока входа.';return;}
+  const {data:{session}}=await sb.auth.getSession();
+  if(!session){return showLogin();}
+  const {data:member,error:me}=await sb.rpc('kitchen_is_member');
+  if(me||!member){app.innerHTML='Этот аккаунт ('+esc(session.user.email)+') не входит в семью. Доступ невозможен.<br><button class="deny" id="out">Выйти</button>';
+    document.getElementById('out').onclick=async()=>{await sb.auth.signOut();location.reload();};return;}
+  const {data,error}=await sb.auth.oauth.getAuthorizationDetails(authId);
+  if(error){app.textContent='Ошибка: '+error.message;return;}
+  if(!data.authorization_id&&data.redirect_url){location.href=data.redirect_url;return;}
+  const scopes=(data.scope||'').split(' ').filter(Boolean);
+  let host='';try{host=new URL(data.redirect_uri).hostname;}catch(e){}
+  app.innerHTML='<p>Приложение <b>'+esc(data.client?.name||'неизвестное')+'</b> просит доступ к данным семейной кухни как '+esc(session.user.email)+'.</p>'+
+   '<p class="muted">Вернёт на: <code>'+esc(data.redirect_uri)+'</code> (хост: '+esc(host)+')</p>'+
+   (scopes.length?'<p class="muted">Права: '+scopes.map(esc).join(', ')+'</p>':'')+
+   '<button id="ok">Разрешить</button><button class="deny" id="no">Отклонить</button>';
+  document.getElementById('ok').onclick=()=>decide(true);
+  document.getElementById('no').onclick=()=>decide(false);
+}
+async function decide(ok){
+  app.textContent='Подождите…';
+  const f=ok?sb.auth.oauth.approveAuthorization:sb.auth.oauth.denyAuthorization;
+  const {data,error}=await f.call(sb.auth.oauth,authId);
+  if(error){app.textContent='Ошибка: '+error.message;return;}
+  location.href=data.redirect_url;
+}
+function showLogin(){
+  app.innerHTML='<p>Войдите по почте — придёт код/ссылка.</p><input id="em" type="email" placeholder="email" autocomplete="email"><button id="go">Прислать ссылку</button><div id="msg" class="muted"></div>';
+  document.getElementById('go').onclick=async()=>{
+    const email=document.getElementById('em').value.trim();
+    const {error}=await sb.auth.signInWithOtp({email,options:{emailRedirectTo:location.href}});
+    document.getElementById('msg').textContent=error?('Ошибка: '+error.message):'Письмо отправлено. Откройте ссылку из него на этом устройстве.';
+  };
+}
+main();
+</script>
+</body>
+</html>
