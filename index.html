@@ -574,25 +574,98 @@ const FAMILY = ['azatkhairutdinov@gmail.com', 'bolotova9708@gmail.com'];
 const sb = window.supabase.createClient(SB_URL, SB_KEY, {auth: {persistSession: true, autoRefreshToken: true, detectSessionInUrl: true}});
 
 function makeDb(){
+  // Слой совместимости: экран видит прежние «документы», а данные лежат в нормальных таблицах.
   const cache = new Map(), subs = new Set(); let loaded = false;
   const key = (c, id) => c + '/' + id;
-  const notify = c => subs.forEach(s => { if (s.c === c) s.fire(); });
+  const notify = c => subs.forEach(s => { if (!c || s.c === c) s.fire(); });
   const put = (c, id, data) => { if (data == null) cache.delete(key(c, id)); else cache.set(key(c, id), {c, id, data}); notify(c); };
   const docsOf = c => [...cache.values()].filter(r => r.c === c);
+  const ms = v => v ? Date.parse(v) : undefined;
+  const iso = v => new Date(v).toISOString();
+  const clean = o => { for (const k in o) if (o[k] === undefined || o[k] === null) delete o[k]; return o; };
+  const by = (rows, f) => { const m = {}; for (const r of rows) (m[r[f]] = m[r[f]] || []).push(r); for (const k in m) m[k].sort((a, b) => a.pos - b.pos); return m; };
+  const PCOL = {name: 'name', unit: 'unit', cad: 'cadence', monthly: 'monthly_qty', per: 'per_trip_qty', store: 'store', price: 'price', place: 'place', min: 'min_qty', step: 'step', order: 'sort_order', aisle: 'aisle', note: 'note'};
+  const SCOL = {stock: 'qty', bought: 'bought_at', made: 'made_at', frozen: 'frozen'};
+  const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+
   async function load(){
-    const a = await sb.from('kitchen_docs').select('collection,id,data').neq('collection', 'log').limit(5000);
-    if (a.error) throw a.error;
-    const b = await sb.from('kitchen_docs').select('collection,id,data').eq('collection', 'log').order('updated_at', {ascending: false}).limit(200);
-    if (b.error) throw b.error;
-    cache.clear(); for (const r of [...a.data, ...b.data]) cache.set(key(r.collection, r.id), {c: r.collection, id: r.id, data: r.data});
+    const T = ['products', 'stock', 'keep_rules', 'metro_offers', 'recipes', 'recipe_ingredients', 'recipe_outputs', 'recipe_steps', 'recipe_reminders', 'plan_slots', 'settings', 'trips', 'trip_items', 'acks'];
+    const res = await Promise.all([...T.map(t => sb.from(t).select('*').limit(5000)), sb.from('log').select('*').order('ts', {ascending: false}).limit(200)]);
+    for (const r of res) if (r.error) throw r.error;
+    const D = {}; T.forEach((t, i) => D[t] = res[i].data); D.log = res[T.length].data;
+    cache.clear();
+    const set = (c, id, data) => cache.set(key(c, id), {c, id, data});
+    const stockBy = {}; D.stock.forEach(s => stockBy[s.product_id] = s);
+    for (const p of D.products){
+      const s = stockBy[p.id] || {};
+      set('products', p.id, clean({name: p.name, unit: p.unit, cad: p.cadence, monthly: +p.monthly_qty, per: +p.per_trip_qty, store: p.store, price: +p.price, place: p.place, stock: +(s.qty || 0), min: +p.min_qty, step: +p.step, order: p.sort_order, aisle: p.aisle, note: p.note, bought: ms(s.bought_at), made: ms(s.made_at), frozen: s.frozen}));
+    }
+    for (const k of D.keep_rules) set('keep', k.product_id, {where: k.stored_in, days: k.shelf_days, frz: k.freezer_days, tip: k.tip});
+    for (const m of D.metro_offers) set('metro', m.product_id, {name: m.sku, p: +m.unit_price, price: m.price_label, qty: +m.qty, note: m.note});
+    const ing = by(D.recipe_ingredients, 'recipe_id'), out = by(D.recipe_outputs, 'recipe_id'), stp = by(D.recipe_steps, 'recipe_id'), rem = by(D.recipe_reminders, 'recipe_id');
+    for (const r of D.recipes){
+      set('recipes', r.id, clean({name: r.name, slot: r.slot, time: r.total_min, active: r.active_min, note: r.note, vera: r.vera_note, store: r.storage_note, lo: r.leftover_ratio == null ? null : +r.leftover_ratio, tools: r.tools, before: r.before_cooking,
+        ingr: (ing[r.id] || []).map(x => [x.product_id, +x.qty]), out: (out[r.id] || []).map(x => [x.product_id, +x.qty]),
+        steps: (stp[r.id] || []).map(x => clean({t: x.body, min: x.timer_min})), ahead: (rem[r.id] || []).map(x => [+x.hours_before, x.body])}));
+    }
+    if (D.plan_slots.length){
+      const plan = {}; for (const d of DAYS) plan[d] = {prep: []};
+      const g = {}; for (const r of D.plan_slots){ const k = r.day + '|' + r.slot; (g[k] = g[k] || []).push(r); }
+      for (const k in g){ const [d, sl] = k.split('|'), ids = g[k].sort((a, b) => a.pos - b.pos).map(x => x.recipe_id); plan[d][sl] = (sl !== 'prep' && ids.length === 1) ? ids[0] : ids; }
+      set('plan', 'week', plan);
+    }
+    const S = D.settings[0];
+    if (S){
+      const cfg = clean({payday: S.payday, lastWeek: ms(S.last_week_at), lastBi: ms(S.last_bi_at), lastMonth: ms(S.last_month_at)});
+      if (Object.keys(cfg).length) set('config', 'main', cfg);
+      set('config', 'times', S.meal_times);
+    }
+    const T0 = D.trips[0];
+    if (T0){ const checked = {}; D.trip_items.filter(i => i.trip_id === T0.id).forEach(i => checked[i.product_id] = +i.qty); set('trips', 'current', clean({type: T0.type, started: ms(T0.started_at), metro: T0.metro ? true : null, checked})); }
+    if (D.acks.length){ const keys = {}; D.acks.forEach(a => keys[a.alert_key] = ms(a.acked_at)); set('acks', 'recent', {keys}); }
+    for (const l of D.log) set('log', String(l.id), clean({ts: ms(l.ts), day: l.day, who: l.who, text: l.text, recipe: l.recipe_id, metro: l.metro ? true : null, sum: l.sum == null ? null : +l.sum, lines: l.lines}));
     loaded = true; subs.forEach(s => s.fire());
   }
-  sb.channel('kitchen_docs').on('postgres_changes', {event: '*', schema: 'public', table: 'kitchen_docs'}, p => {
-    if (p.eventType === 'DELETE'){ if (p.old && p.old.collection) put(p.old.collection, p.old.id, null); }
-    else if (p.new) put(p.new.collection, p.new.id, p.new.data);
-  }).subscribe();
+
+  const WATCH = ['products', 'stock', 'keep_rules', 'metro_offers', 'recipes', 'recipe_ingredients', 'recipe_outputs', 'recipe_steps', 'recipe_reminders', 'plan_slots', 'settings', 'trips', 'trip_items', 'acks', 'log'];
+  let tm = null;
+  const later = () => { clearTimeout(tm); tm = setTimeout(() => { if (typeof wbusy !== 'undefined' && wbusy) return later(); load().catch(() => {}); }, 500); };
+  let ch = sb.channel('kitchen'); WATCH.forEach(t => { ch = ch.on('postgres_changes', {event: '*', schema: 'public', table: t}, later); }); ch.subscribe();
   let hidden = 0;
   document.addEventListener('visibilitychange', () => { if (document.hidden) hidden = Date.now(); else if (hidden && Date.now() - hidden > 20000) load().catch(() => {}); });
+
+  const fail = e => { if (e) throw e; };
+  const quote = k => '"' + String(k).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  const W = {
+    async products(id, patch){
+      const st = {}, pr = {};
+      for (const k in patch){ if (k in SCOL){ const col = SCOL[k], v = patch[k]; st[col] = (col === 'bought_at' || col === 'made_at') ? (v ? iso(v) : null) : v; } else if (k in PCOL) pr[PCOL[k]] = patch[k]; }
+      if (Object.keys(st).length) fail((await sb.from('stock').upsert({product_id: id, ...st}, {onConflict: 'product_id'})).error);
+      if (Object.keys(pr).length) fail((await sb.from('products').update(pr).eq('id', id)).error);
+    },
+    async config(id, data){
+      if (id === 'times') return fail((await sb.from('settings').upsert({id: 1, meal_times: data})).error);
+      const row = {id: 1};
+      if ('payday' in data) row.payday = data.payday || null;
+      if ('lastWeek' in data) row.last_week_at = data.lastWeek ? iso(data.lastWeek) : null;
+      if ('lastBi' in data) row.last_bi_at = data.lastBi ? iso(data.lastBi) : null;
+      if ('lastMonth' in data) row.last_month_at = data.lastMonth ? iso(data.lastMonth) : null;
+      fail((await sb.from('settings').upsert(row)).error);
+    },
+    async trips(id, t){
+      fail((await sb.from('trips').upsert({id, type: t.type, metro: !!t.metro, started_at: iso(t.started || Date.now())})).error);
+      const ks = Object.keys(t.checked || {});
+      if (ks.length) fail((await sb.from('trip_items').delete().eq('trip_id', id).not('product_id', 'in', '(' + ks.map(quote).join(',') + ')')).error);
+      else fail((await sb.from('trip_items').delete().eq('trip_id', id)).error);
+      if (ks.length) fail((await sb.from('trip_items').upsert(ks.map(k => ({trip_id: id, product_id: k, qty: t.checked[k]})))).error);
+    },
+    async acks(id, data){
+      const ks = Object.keys(data.keys || {});
+      if (ks.length) fail((await sb.from('acks').delete().not('alert_key', 'in', '(' + ks.map(quote).join(',') + ')')).error);
+      else fail((await sb.from('acks').delete().neq('alert_key', '')).error);
+      if (ks.length) fail((await sb.from('acks').upsert(ks.map(k => ({alert_key: k, acked_at: iso(data.keys[k])})))).error);
+    }
+  };
   const coll = (c, ord, lim) => ({
     orderBy: (f, dir = 'asc') => coll(c, [f, dir], lim),
     limit: n => coll(c, ord, n),
@@ -600,13 +673,18 @@ function makeDb(){
       const s = {c, fire(){ let rs = docsOf(c); if (ord){ const [f, d] = ord, m = d === 'desc' ? -1 : 1; rs.sort((x, y) => ((x.data[f] > y.data[f]) - (x.data[f] < y.data[f])) * m); } if (lim) rs = rs.slice(0, lim); cb({docs: rs.map(r => ({id: r.id, data: () => r.data}))}); }};
       subs.add(s); if (loaded) s.fire(); return () => subs.delete(s);
     },
-    async add(data){ const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7); put(c, id, data); const {error} = await sb.from('kitchen_docs').insert({collection: c, id, data}); if (error) throw error; return {id}; }
+    async add(data){
+      if (c !== 'log') throw new Error('add: ' + c);
+      const id = 'tmp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); put(c, id, data);
+      const {error} = await sb.from('log').insert({ts: iso(data.ts || Date.now()), day: data.day, who: data.who || null, text: data.text, recipe_id: data.recipe || null, metro: !!data.metro, sum: data.sum == null ? null : data.sum, lines: data.lines || []});
+      if (error) throw error; return {id};
+    }
   });
   const doc = path => { const i = path.indexOf('/'), c = path.slice(0, i), id = path.slice(i + 1); return {
     onSnapshot(cb){ const s = {c, fire(){ const r = cache.get(path); cb({exists: !!r, id, data: () => r && r.data}); }}; subs.add(s); if (loaded) s.fire(); return () => subs.delete(s); },
-    async update(patch){ const cur = cache.get(path); put(c, id, {...(cur ? cur.data : {}), ...patch}); const {error} = await sb.rpc('kitchen_merge', {p_collection: c, p_id: id, p_patch: patch}); if (error) throw error; },
-    async set(data){ put(c, id, data); const {error} = await sb.from('kitchen_docs').upsert({collection: c, id, data}); if (error) throw error; },
-    async delete(){ put(c, id, null); const {error} = await sb.from('kitchen_docs').delete().eq('collection', c).eq('id', id); if (error) throw error; }
+    async update(patch){ const cur = cache.get(path); put(c, id, {...(cur ? cur.data : {}), ...patch}); if (c === 'products') return W.products(id, patch); throw new Error('update: ' + path); },
+    async set(data){ put(c, id, data); if (c === 'config') return W.config(id, data); if (c === 'trips') return W.trips(id, data); if (c === 'acks') return W.acks(id, data); throw new Error('set: ' + path); },
+    async delete(){ put(c, id, null); if (c === 'trips') return fail((await sb.from('trips').delete().eq('id', id)).error); throw new Error('delete: ' + path); }
   }; };
   return {collection: c => coll(c), doc, load};
 }
